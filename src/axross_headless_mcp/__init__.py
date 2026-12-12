@@ -1,3 +1,3 @@
 """axross-headless-mcp (see README.md)."""
 
-__version__ = "0.15.188"
+__version__ = "0.15.189"
