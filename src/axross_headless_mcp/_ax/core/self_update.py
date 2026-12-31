@@ -107,6 +107,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from core import background_net as BN
+from core import build_config
 from core import open_limits as OL
 from core.mcp_catalog import clean_text
 
@@ -494,15 +496,16 @@ def _user_agent() -> str:
     return f"axross/{__version__} (update check)"
 
 
-def proxy_handler() -> urllib.request.ProxyHandler:
-    """urllib's proxy handler for the GitHub hosts: the default proxy of
-    Settings > Network & Proxy (SOCKS, HTTPS and NTLM through the loopback
-    shim), else the environment's proxies. A default proxy that cannot be
-    read or used fails closed - never a silent direct connection."""
+def proxy_handler(host: str = "api.github.com") -> urllib.request.ProxyHandler:
+    """urllib's proxy handler for *host* (the GitHub hosts by default): the
+    default proxy of Settings > Network & Proxy as decided for that host
+    (bypass list, PAC; SOCKS, HTTPS and NTLM through the loopback shim),
+    else the environment's proxies. A default proxy that cannot be read or
+    used fails closed - never a silent direct connection."""
     from core import proxy_settings as PS
 
     try:
-        resolution = PS.resolve("default", None, "api.github.com", 443, "https")
+        resolution = PS.resolve("default", None, host, 443, "https")
     except (PS.ProxyResolutionError, OSError, ValueError) as exc:
         raise UpdateError(f"the default proxy cannot be used: {exc}") from None
     if resolution.config is None:
@@ -520,16 +523,17 @@ def proxy_handler() -> urllib.request.ProxyHandler:
     return urllib.request.ProxyHandler({"https": proxies["https"], "http": proxies["http"]})
 
 
-def build_opener(*, handlers=(), ssl_context=None) -> urllib.request.OpenerDirector:
-    """The opener of every update request: the proxy of :func:`proxy_handler`,
-    no automatic redirects (:func:`fetch` follows them itself). *handlers*
-    and *ssl_context* are for tests."""
+def build_opener(*, handlers=(), ssl_context=None,
+                 host: str = "api.github.com") -> urllib.request.OpenerDirector:
+    """The opener of every update request: the proxy of :func:`proxy_handler`
+    for *host*, no automatic redirects (:func:`fetch` follows them itself).
+    *handlers* and *ssl_context* are for tests."""
     from core.agent_net import opener_without_redirects
 
     extra = list(handlers)
     if ssl_context is not None:
         extra.append(urllib.request.HTTPSHandler(context=ssl_context))
-    return opener_without_redirects(proxy_handler(), *extra)
+    return opener_without_redirects(proxy_handler(host), *extra)
 
 
 def _check_url(url: str, hosts=None) -> str:
@@ -568,7 +572,8 @@ def fetch(url: str, *, opener, max_bytes: int, timeout: float = READ_TIMEOUT,
           deadline: float | None = None, accept: str = "application/octet-stream",
           sink: Callable[[bytes], None] | None = None,
           progress: Callable[[int, int], None] | None = None, total: int = 0,
-          cancel: threading.Event | None = None, hosts=None) -> bytes | int:
+          cancel: threading.Event | None = None, hosts=None,
+          user_agent: str | None = None) -> bytes | int:
     """GET *url* over https from an allowed host (*hosts*, default
     :data:`ALLOWED_HOSTS`), following up to :data:`MAX_REDIRECTS` redirects
     (each target checked). Returns the body, or with *sink* hands each chunk
@@ -577,10 +582,11 @@ def fetch(url: str, *, opener, max_bytes: int, timeout: float = READ_TIMEOUT,
     current = url
     for _hop in range(MAX_REDIRECTS + 1):
         host = _check_url(current, hosts)
-        headers = {"Accept": accept, "User-Agent": _user_agent()}
+        headers = {"Accept": accept, "User-Agent": user_agent or _user_agent()}
         if host == "api.github.com":
             headers["X-GitHub-Api-Version"] = "2022-11-28"
         request = urllib.request.Request(current, headers=headers)
+        BN.contacted(current)
         try:
             response = opener.open(request, timeout=timeout)
         except urllib.error.HTTPError as exc:
@@ -628,6 +634,7 @@ def _read(response, host, max_bytes, deadline, sink, progress, total, cancel) ->
         if not chunk:
             break
         got += len(chunk)
+        BN.received(len(chunk))
         if got > max_bytes:
             raise UpdateError(f"{host}'s answer is larger than {max_bytes} bytes - refused")
         if sink is not None:
@@ -1399,11 +1406,18 @@ def _set_bool(key: str, value) -> None:
 
 
 def check_at_start() -> bool:
-    return _bool_setting(SETTING_CHECK, True)
+    """False: the check at start is set to "never" (core.background_app)."""
+    from core import background_app
+
+    return background_app.gate().policy("update_check") != BN.NEVER
 
 
 def set_check_at_start(value: bool) -> None:
-    _set_bool(SETTING_CHECK, value)
+    if type(value) is not bool:
+        raise ValueError(f"{SETTING_CHECK} must be true or false, not {value!r}")
+    from core import background_app
+
+    background_app.gate().set_policy("update_check", BN.ALLOW if value else BN.NEVER)
 
 
 def auto_download() -> bool:
@@ -1448,10 +1462,20 @@ def record_check(text: str, when: float | None = None) -> None:
 DISTRIBUTION_MARKER = "/etc/axross/no-update-check"
 
 
+def _distribution_source(marker: str | None = None) -> str:
+    """What says a distribution package installed axross: its build or the marker file."""
+    if marker is None and build_config.DISTRIBUTION_BUILD:
+        return "a distribution build: core.build_config"
+    return DISTRIBUTION_MARKER if marker is None else marker
+
+
 def packaged_by_distribution(marker: str | None = None) -> bool:
-    """True when a distribution package installed axross (its marker file exists). Not on
+    """True when a distribution package installed axross: its build said so
+    (core.build_config.DISTRIBUTION_BUILD) or its marker file exists. The marker not on
     Windows: there /etc/... is C:\\etc\\..., a folder any local user may create - it switched
     the update check off for everybody's pip install."""
+    if marker is None and build_config.DISTRIBUTION_BUILD:
+        return True
     if marker is None and sys.platform == "win32":
         return False
     try:
@@ -1460,20 +1484,28 @@ def packaged_by_distribution(marker: str | None = None) -> bool:
         return False
 
 
-def start_check_allowed(environ=None, marker: str | None = None) -> tuple[bool, str]:
-    """Whether the check at start may run, and why not."""
+def blocked_reason(environ=None, marker: str | None = None) -> str:
+    """What forbids any check axross starts by itself, whatever the settings
+    say - "" when nothing does: the environment, a distribution package, the
+    paranoid mode."""
     environ = os.environ if environ is None else environ
     if (environ.get(NO_CHECK_ENV) or "").strip().lower() in _TRUTHY:
-        return False, f"{NO_CHECK_ENV} is set"
+        return f"{NO_CHECK_ENV} is set"
     if not getattr(sys, "frozen", False) and packaged_by_distribution(marker):   # (a bundle is not the package's)
-        return False, f"installed by a distribution package ({DISTRIBUTION_MARKER if marker is None else marker})"
-    if not check_at_start():
-        return False, "switched off in Settings > Updates"
+        return f"installed by a distribution package ({_distribution_source(marker)})"
     from core.security_mode import is_paranoid
 
     if is_paranoid():
-        return False, "paranoid security mode: no automatic network request at start"
-    return True, ""
+        return "paranoid security mode: no automatic network request at start"
+    return ""
+
+
+def start_check_allowed(environ=None, marker: str | None = None) -> tuple[bool, str]:
+    """Whether the check at start may run (or be asked for), and why not."""
+    why = blocked_reason(environ, marker)
+    if not why and not check_at_start():
+        why = "switched off in Settings > Updates"
+    return not why, why
 
 
 __all__ = [
@@ -1495,6 +1527,7 @@ __all__ = [
     "TRUSTED_KEYS",
     "UpdateError",
     "asset_name",
+    "blocked_reason",
     "build_opener",
     "check",
     "detect_install",

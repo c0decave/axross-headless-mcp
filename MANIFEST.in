@@ -1,0 +1,4 @@
+include LICENSE NOTICE CHANGELOG.md README.md PACKAGING.md
+graft packaging/linux
+graft tests
+global-exclude __pycache__ *.py[cod]

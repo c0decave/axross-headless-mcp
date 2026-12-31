@@ -4,6 +4,25 @@ What changed in each release of axross-headless-mcp. The code is axross's MCP
 server (https://github.com/c0decave/axross), written out by axross's
 `scripts/export_standalone.py mcp`; its version is axross's.
 
+## 0.15.191 - 2026-12-31
+
+The MCP server's part of axross 0.15.191. New tool `scan_watermarks`
+(read-only): watermarks, tracking IDs and provenance marks in files. The
+server makes no background connection of its own unless that purpose is set to
+*Always allow* in axross's settings. An undo entry records which connection a
+step was made on, as a digest. The rest of 0.15.191 is the desktop program's.
+
+## 0.15.190 - 2026-12-13
+
+The MCP server's part of axross 0.15.190: no change of its tools; the
+version follows axross's (0.15.190's info card on hover and the Markdown
+viewer's TIFF fix are the desktop program's). For Linux distributions:
+`LICENSE` is the Apache-2.0 text as published, with the copyright in
+`NOTICE`; `PACKAGING.md` says what a package builds and installs; the man
+page `packaging/linux/axross-headless-mcp.1` is written from `--help`; a
+distribution's build can keep the update check off with one line
+(`DISTRIBUTION_BUILD` in `core/build_config.py`).
+
 ## 0.15.189 - 2026-12-10
 
 The MCP server's part of axross 0.15.189: no change of its tools; the
